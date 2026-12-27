@@ -11958,6 +11958,26 @@ interface QuoteFormProps {
   onBack: () => void;
 }
 
+// Service rates are amounts, not free-form text. Reject ambiguous thousands separators.
+export function priceCents(value: unknown): number | null {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const match = /^(\d+)(?:[.,](\d{1,2}))?$/.exec(String(value).trim());
+  if (!match) return null;
+  const cents = Number(match[1] + (match[2] || "").padEnd(2, "0"));
+  return Number.isSafeInteger(cents) ? cents : null;
+}
+
+// Route distances are expressed in miles, rounded to one decimal by QuoteForm.
+export function quoteCents(basePrice: unknown, pricePerMile: unknown, miles: number): number | null {
+  const base = priceCents(basePrice);
+  const rate = priceCents(pricePerMile);
+  const tenths = Math.round(miles * 10);
+  if (base === null || rate === null || !Number.isSafeInteger(tenths) || tenths <= 0 ||
+      !Number.isSafeInteger(rate * tenths)) return null;
+  const total = base + Math.round(rate * tenths / 10);
+  return Number.isSafeInteger(total) ? total : null;
+}
+
 export default function QuoteForm({ service, onNext, onBack }: QuoteFormProps) {
   const [date, setDate] = useState<Date>();
   const [distance, setDistance] = useState<number>(0);
@@ -11980,6 +12000,12 @@ export default function QuoteForm({ service, onNext, onBack }: QuoteFormProps) {
 
   // Geocode addresses and calculate distance
   useEffect(() => {
+    let current = true;
+    setDistance(0);
+    form.setValue("distance", 0);
+    setIsCalculating(false);
+    setPickupCoords(null);
+    setDeliveryCoords(null);
     const calculateDistance = async () => {
       if (!pickupAddress || pickupAddress.length < 5 || !deliveryAddress || deliveryAddress.length < 5) {
         return;
@@ -11992,6 +12018,7 @@ export default function QuoteForm({ service, onNext, onBack }: QuoteFormProps) {
         const pickupRes = await apiRequest("POST", "/api/geocode", { address: pickupAddress });
         const pickupData = await pickupRes.json();
 
+        if (!current) return;
         if (!pickupData.coordinates) {
           toast({
             title: "Invalid pickup address",
@@ -12008,6 +12035,7 @@ export default function QuoteForm({ service, onNext, onBack }: QuoteFormProps) {
         const deliveryRes = await apiRequest("POST", "/api/geocode", { address: deliveryAddress });
         const deliveryData = await deliveryRes.json();
 
+        if (!current) return;
         if (!deliveryData.coordinates) {
           toast({
             title: "Invalid delivery address",
@@ -12029,19 +12057,20 @@ export default function QuoteForm({ service, onNext, onBack }: QuoteFormProps) {
         });
         const routeData = await routeRes.json();
 
-        if (routeData.distance) {
+        if (current && Number.isFinite(routeData.distance) && routeData.distance > 0) {
           // Distance is already in miles from the server
           setDistance(Number(routeData.distance.toFixed(1)));
           form.setValue("distance", Number(routeData.distance.toFixed(1)));
         }
       } catch (error) {
+        if (!current) return;
         toast({
           title: "Error calculating route",
           description: "Please check your addresses and try again.",
           variant: "destructive",
         });
       } finally {
-        setIsCalculating(false);
+        if (current) setIsCalculating(false);
       }
     };
 
@@ -12052,16 +12081,11 @@ export default function QuoteForm({ service, onNext, onBack }: QuoteFormProps) {
       }
     }, 1000);
 
-    return () => clearTimeout(timeoutId);
+    return () => { current = false; clearTimeout(timeoutId); };
   }, [pickupAddress, deliveryAddress, form, toast]);
 
-  const calculatePrice = () => {
-    const basePrice = parseFloat(service.basePrice);
-    const pricePerMile = parseFloat(service.pricePerMile);
-    return basePrice + (distance * pricePerMile);
-  };
-
-  const estimatedPrice = calculatePrice();
+  const totalCents = quoteCents(service.basePrice, service.pricePerMile, distance);
+  const estimatedPrice = totalCents === null ? null : totalCents / 100;
 
   const onSubmit = (data: QuoteFormData) => {
     if (distance === 0) {
@@ -12070,6 +12094,10 @@ export default function QuoteForm({ service, onNext, onBack }: QuoteFormProps) {
         description: "Please enter valid pickup and delivery addresses.",
         variant: "destructive",
       });
+      return;
+    }
+    if (estimatedPrice === null || isCalculating) {
+      toast({ title: "Unable to calculate price", variant: "destructive" });
       return;
     }
     onNext({ ...data, estimatedPrice });
@@ -12181,7 +12209,7 @@ export default function QuoteForm({ service, onNext, onBack }: QuoteFormProps) {
               <div className="flex items-baseline gap-2">
                 <DollarSign className="w-6 h-6 text-accent" />
                 <span className="text-4xl font-bold text-foreground" data-testid="text-estimated-price">
-                  ${estimatedPrice.toFixed(2)}
+                  {estimatedPrice === null ? "—" : "$" + estimatedPrice.toFixed(2)}
                 </span>
               </div>
               {distance > 0 && (
@@ -12206,7 +12234,7 @@ export default function QuoteForm({ service, onNext, onBack }: QuoteFormProps) {
           <Button
             type="submit"
             className="flex-1"
-            disabled={isCalculating || distance === 0}
+            disabled={isCalculating || estimatedPrice === null}
             data-testid="button-get-quote"
           >
             {isCalculating ? (
